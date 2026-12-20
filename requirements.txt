@@ -1,0 +1,8 @@
+
+gradio==6.34.0
+google-genai
+python-dotenv
+pypdf
+python-docx
+reportlab
+matplotlib
