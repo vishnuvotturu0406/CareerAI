@@ -13,7 +13,8 @@ from docx import Document
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-
+from google.genai import types
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from database import (
     create_tables,
     save_student,
@@ -34,11 +35,140 @@ from database import (
 
 load_dotenv()
 create_tables()
+SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
+
+if not SESSION_SECRET_KEY:
+    raise RuntimeError("SESSION_SECRET_KEY is missing from environment variables.")
+
+# Separate non-sensitive key for Gradio BrowserState client-side obfuscation
+# so SESSION_SECRET_KEY is never exposed in window.gradio_config.
+BROWSER_STORAGE_SECRET = os.getenv(
+    "BROWSER_STORAGE_SECRET",
+    "careerai-browser-storage-v1",
+)
+
+session_serializer = URLSafeTimedSerializer(SESSION_SECRET_KEY)
 
 API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL_NAME = "gemini-3.8-flash"
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+MODEL_CANDIDATES = list(
+    dict.fromkeys(
+        m
+        for m in [
+            DEFAULT_MODEL,
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash",
+        ]
+        if m
+    )
+)
+MODEL_NAME = MODEL_CANDIDATES[0]
+GEMINI_TIMEOUT_MS = 30000
 
-client = genai.Client(api_key=API_KEY) if API_KEY else None
+client = (
+    genai.Client(
+        api_key=API_KEY,
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+    )
+    if API_KEY
+    else None
+)
+
+
+def is_retryable_gemini_error(error):
+    msg = str(error).upper()
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "UNAVAILABLE",
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "404",
+            "NOT_FOUND",
+            "TIMEOUT",
+            "TIMED OUT",
+            "DEADLINE_EXCEEDED",
+            "CONNECTION",
+            "RESET BY PEER",
+        )
+    )
+
+
+def stream_gemini_report(prompt, max_output_tokens=4096, temperature=0.4):
+    """Stream a report from Gemini with automatic model fallback and timeout protection."""
+    if client is None:
+        raise gr.Error("Gemini API key not found. Check your .env file.")
+
+    last_error = None
+    quota_exceeded_only = False
+
+    for index, model_name in enumerate(MODEL_CANDIDATES):
+        response_text = ""
+        try:
+            print(f"CareerAI: Connecting to {model_name} ({index + 1}/{len(MODEL_CANDIDATES)})...")
+            if index == 0:
+                yield ("status", f"⏳ **Connecting to Gemini AI (`{model_name}`)...**")
+            else:
+                yield ("status", f"🔄 **Switching to backup model (`{model_name}`) for faster response...**")
+
+            request_start = time.perf_counter()
+            stream = client.models.generate_content_stream(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                ),
+            )
+
+            for chunk in stream:
+                if chunk.text:
+                    response_text += chunk.text
+                    yield ("chunk", response_text)
+
+            elapsed_time = time.perf_counter() - request_start
+
+            if not response_text.strip():
+                print(f"CareerAI: {model_name} returned empty output; trying next model.")
+                last_error = RuntimeError(f"{model_name} returned an empty response.")
+                continue
+
+            print(f"CareerAI: Completed using {model_name} in {elapsed_time:.2f}s")
+            yield ("done", (response_text, model_name, elapsed_time))
+            return
+
+        except gr.Error:
+            raise
+
+        except Exception as error:
+            last_error = error
+            error_msg = str(error).upper()
+            print(f"GEMINI ERROR ({model_name}):", repr(error))
+
+            if "429" in error_msg or "RESOURCE_EXHAUSTED" in error_msg:
+                quota_exceeded_only = True
+
+            if not response_text and is_retryable_gemini_error(error) and index < len(MODEL_CANDIDATES) - 1:
+                time.sleep(1)
+                continue
+
+            if response_text:
+                elapsed_time = time.perf_counter() - request_start
+                yield ("done", (response_text, model_name, elapsed_time))
+                return
+
+            break
+
+    if quota_exceeded_only:
+        raise gr.Error(
+            "Gemini API quota exceeded across available models. Please check your Google AI Studio usage."
+        )
+
+    raise gr.Error(
+        f"Gemini AI is currently unavailable. Please try again shortly. ({last_error})"
+    )
 
 
 # ============================================================
@@ -51,18 +181,32 @@ def safe_filename(value):
     return cleaned or "Student"
 
 
-def get_latest_student_name():
-    """Get the name attached to the newest saved report, if available."""
-    reports = get_saved_reports()
+def get_latest_student_name(user_id):
+    """Get the name attached to the newest saved report for a user, if available."""
+    reports = get_saved_reports(user_id)
     if reports:
         return reports[0][1] or "Student"
     return "Student"
 
+
 def get_authenticated_user_id(current_user):
-    if not current_user:
+    if not current_user or not isinstance(current_user, str):
         raise gr.Error("Please log in to continue.")
 
-    return current_user["user_id"]
+    try:
+        session_data = session_serializer.loads(
+            current_user,
+            salt="careerai-session",
+            max_age=7 * 24 * 60 * 60,
+        )
+
+        if not isinstance(session_data, dict) or "user_id" not in session_data:
+            raise gr.Error("Your session has expired. Please log in again.")
+
+        return session_data["user_id"]
+
+    except (BadSignature, SignatureExpired, TypeError, KeyError, ValueError):
+        raise gr.Error("Your session has expired. Please log in again.")
 
 # ============================================================
 # 2.1 USER AUTHENTICATION HANDLERS
@@ -99,6 +243,8 @@ def handle_registration(name, email, password, confirm_password):
             "⚠️ Please fill in all fields.",
             gr.update(visible=True),
             gr.update(visible=False),
+            gr.update(),
+            gr.update(),
         )
 
     if password != confirm_password:
@@ -106,6 +252,8 @@ def handle_registration(name, email, password, confirm_password):
             "❌ Passwords do not match.",
             gr.update(visible=True),
             gr.update(visible=False),
+            gr.update(),
+            gr.update(),
         )
 
     success, message = register_user(name, email, password)
@@ -115,12 +263,16 @@ def handle_registration(name, email, password, confirm_password):
             "✅ Account created successfully! Please log in.",
             gr.update(visible=False),
             gr.update(visible=True),
+            "",
+            "",
         )
 
     return (
         f"❌ {message}",
         gr.update(visible=True),
         gr.update(visible=False),
+        "",
+        "",
     )
 
 
@@ -133,6 +285,7 @@ def handle_login(email, password):
             gr.update(visible=True),
             gr.update(visible=False),
             gr.update(visible=False),
+            "",
         )
 
     user = login_user(email, password)
@@ -144,24 +297,54 @@ def handle_login(email, password):
             gr.update(visible=True),
             gr.update(visible=False),
             gr.update(visible=False),
+            "",
         )
 
+    session_token = session_serializer.dumps(
+        {"user_id": user["user_id"]},
+        salt="careerai-session",
+    )
+
     return (
-        user,
+        session_token,
         f"Welcome, {user['name']}!",
         gr.update(visible=False),
         gr.update(visible=True),
         gr.update(visible=True),
+        "",
     )
 
 
 def handle_logout():
     return (
-        None,
+        {"logged_out": True},
         "👋 You have logged out successfully.",
         gr.update(visible=True),
         gr.update(visible=False),
         gr.update(visible=False),
+        gr.update(visible=False),
+        gr.update(visible=False),
+        gr.update(visible=True),
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Not Sure",
+        "",
+        None,
+        "",
+        "### 📊 Resume Score\nYour score will appear here after analysis.",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        None,
+        None,
     )
 
 
@@ -220,79 +403,57 @@ IMPORTANT:
 """
 
     
-    for attempt in range(3):
-        response_text = ""
+    response_text = ""
+    model_used = MODEL_NAME
+    elapsed_time = 0.0
 
-        try:
-            print(f"CareerAI: Connecting to Gemini (attempt {attempt + 1}/3)...")
-            yield "⏳ **Connecting to Gemini AI... Please wait.**"
+    for event, payload in stream_gemini_report(
+        prompt,
+        max_output_tokens=4096,
+        temperature=0.4,
+    ):
+        if event == "status":
+            yield payload
+        elif event == "chunk":
+            yield payload
+        elif event == "done":
+            response_text, model_used, elapsed_time = payload
 
-            request_start = time.perf_counter()
+    if not response_text.strip():
+        raise gr.Error("Gemini returned an empty response.")
 
-            stream = client.models.generate_content_stream(
-                model=MODEL_NAME,
-                contents=prompt,
-            )
+    try:
+        # Save career guidance to database
+        student_id = save_student(
+            name.strip(),
+            skills.strip(),
+            interest or "Not Sure",
+            user_id,
+        )
 
-            for chunk in stream:
-                if chunk.text:
-                    response_text += chunk.text
-                    yield response_text
+        save_report(
+            student_id,
+            career_report=response_text,
+            user_id=user_id,
+        )
 
-            elapsed_time = time.perf_counter() - request_start
+        print("CareerAI: Career report saved successfully.")
+        print(f"Gemini response time: {elapsed_time:.2f} seconds ({model_used})")
 
-            if not response_text.strip():
-                raise gr.Error("Gemini returned an empty response.")
+        footer = (
+            f"\n\n---\n✅ **Saved to My Reports** · "
+            f"Generated in **{elapsed_time:.1f}s** using `{model_used}`"
+        )
+        yield response_text + footer
 
-            # Save career guidance to database
-            student_id = save_student(
-                name.strip(),
-                skills.strip(),
-                interest or "Not Sure",
-                user_id,
-            )
+    except gr.Error:
+        raise
 
-            save_report(
-                student_id,
-                career_report=response_text,
-                user_id=user_id,
-            )
-
-            print("CareerAI: Career report saved successfully.")
-            print(f"Gemini response time: {elapsed_time:.2f} seconds")
-            return
-
-        except gr.Error:
-            raise
-
-        except Exception as error:
-            error_message = str(error).upper()
-            print("CAREER GUIDANCE ERROR:", repr(error))
-
-            if "429" in error_message or "RESOURCE_EXHAUSTED" in error_message:
-                raise gr.Error(
-                    "Gemini API quota exceeded. Please check your Google AI Studio usage."
-                )
-
-            if "503" in error_message or "UNAVAILABLE" in error_message:
-                if attempt < 2 and not response_text:
-                    wait_time = 3 * (attempt + 1)
-
-                    yield (
-                        "⏳ **Gemini is temporarily busy. "
-                        f"Retrying in {wait_time} seconds...**"
-                    )
-
-                    time.sleep(wait_time)
-                    continue
-
-                raise gr.Error(
-                    "Gemini is temporarily unavailable. Please try again in a few minutes."
-                )
-
-            raise gr.Error(
-                f"CareerAI could not generate or save the report: {error}"
-            )
+    except Exception as error:
+        print("CAREER GUIDANCE SAVE ERROR:", repr(error))
+        raise gr.Error(
+            f"CareerAI generated the report but could not save it: {error}"
+        )
 
 
 
@@ -312,9 +473,13 @@ def generate_resume_score_dashboard(report_text):
     # -----------------------------------------
 
     score_patterns = [
-        r"Total\s*(?:Score)?\s*[:\-]?\s*(\d{1,3})\s*/\s*100",
-        r"Resume Score\s*[:\-]?\s*(\d{1,3})\s*/\s*100",
-        r"Overall Score\s*[:\-]?\s*(\d{1,3})\s*/\s*100",
+        r"(?:^|[\n|*])\s*Total(?:\s*Score)?[\s:*\-|]*(\d{1,3})\s*/\s*100\b",
+        r"Resume\s*Score[\s:*\-|]*(\d{1,3})\s*/\s*100\b",
+        r"Overall\s*Score[\s:*\-|]*(\d{1,3})\s*/\s*100\b",
+        # 3-column markdown table: | **Total** | **100** | **63** |
+        r"\|\s*\**\s*Total(?:\s*Score)?\s*\**\s*\|\s*\**\s*100\s*\**\s*\|\s*\**\s*(\d{1,3})\s*\**\s*\|",
+        # Plain text: Total Score: 63 out of 100
+        r"(?:^|[\n*])\s*Total(?:\s*Score)?[\s:*\-]*(\d{1,3})\s+out\s+of\s+100\b",
     ]
 
     score = None
@@ -370,15 +535,18 @@ def generate_resume_score_dashboard(report_text):
 
         pattern = (
             rf"{re.escape(category)}"
-            rf"[^\n|]*?"
+            rf"[^\n]*?"
             rf"(\d{{1,3}})\s*/\s*{maximum}\b"
         )
-
-        match = re.search(
-            pattern,
-            report_text,
-            re.IGNORECASE
+        table_pattern = (
+            rf"\|\s*\**[^|\n]*{re.escape(category)}[^|\n]*\**\s*\|"
+            rf"\s*\**\s*{maximum}\s*\**\s*\|"
+            rf"\s*\**\s*(\d{{1,3}})\s*\**\s*\|"
         )
+
+        match = re.search(pattern, report_text, re.IGNORECASE)
+        if not match:
+            match = re.search(table_pattern, report_text, re.IGNORECASE)
 
         if match:
             category_scores[category] = min(
@@ -439,7 +607,8 @@ def generate_resume_score_dashboard(report_text):
 
     return dashboard
 
-def extract_resume_text(file_path):
+def extract_resume_text(file_path, current_user):
+    get_authenticated_user_id(current_user)
     if not file_path:
         raise gr.Error("Please upload your resume first.")
 
@@ -543,7 +712,8 @@ For each category:
 - Explain why the marks were awarded.
 - Identify areas for improvement.
 
-Calculate the total score accurately.
+Calculate the total score accurately and always include a summary line formatted exactly as:
+Total Score: X/100
 
 Also provide an overall rating:
 - 90-100: Excellent
@@ -580,53 +750,30 @@ IMPORTANT RULES:
 """
 
     yield (
-    "⏳ **Analyzing your resume... Please wait.**",
-    "⏳ Generating your complete resume analysis..."
+        "⏳ **Analyzing your resume... Please wait.**",
+        "⏳ Connecting to Gemini AI to stream your resume analysis...",
     )
 
-    resume_report_text = None
+    resume_report_text = ""
+    model_used = MODEL_NAME
+    elapsed_time = 0.0
 
-    for attempt in range(3):
-        try:
-            print(f"CareerAI: Resume analysis attempt {attempt + 1}/3")
-
-            response = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
+    for event, payload in stream_gemini_report(
+        prompt,
+        max_output_tokens=5000,
+        temperature=0.4,
+    ):
+        if event == "status":
+            yield (payload, "⏳ Preparing your complete resume analysis...")
+        elif event == "chunk":
+            yield (
+                "⏳ **Generating your scorecard... Report is streaming live below.**",
+                payload,
             )
+        elif event == "done":
+            resume_report_text, model_used, elapsed_time = payload
 
-            if not response or not response.text:
-                raise Exception("Gemini returned an empty response.")
-
-            resume_report_text = response.text
-            break
-
-        except Exception as error:
-            error_message = str(error).upper()
-            print("RESUME ANALYSIS ERROR:", repr(error))
-
-            if "429" in error_message or "RESOURCE_EXHAUSTED" in error_message:
-                raise gr.Error(
-                    "Gemini API quota exceeded. Please check your API usage."
-                )
-
-            if "503" in error_message or "UNAVAILABLE" in error_message:
-                if attempt < 2:
-                    wait_time = 3 * (2 ** attempt)
-                    yield (
-    "⏳ **Gemini is busy. Retrying...**",
-    f"Please wait {wait_time} seconds."
-    )
-                    time.sleep(wait_time)
-                    continue
-
-                raise gr.Error(
-                    "Gemini is experiencing high demand. Please try again later."
-                )
-
-            raise gr.Error(f"Resume analysis failed: {error}")
-
-    if not resume_report_text:
+    if not resume_report_text.strip():
         raise gr.Error("Unable to generate the resume report.")
 
     
@@ -655,24 +802,47 @@ IMPORTANT RULES:
             connection.close()
 
         if student is None:
-            raise gr.Error(
-                "Generate a Career Guidance report first "
-                "before analyzing your resume."
+            connection = connect_db()
+            try:
+                cursor = connection.cursor()
+                cursor.execute(
+                    "SELECT name FROM users WHERE user_id = ?",
+                    (user_id,),
+                )
+                user_row = cursor.fetchone()
+            finally:
+                connection.close()
+
+            student_name_value = (
+                user_row[0] if user_row and user_row[0] else "Student"
             )
+            student_id = save_student(
+                student_name_value,
+                "Extracted from uploaded resume",
+                "Not Sure",
+                user_id,
+            )
+        else:
+            student_id = student[0]
 
         save_report(
-            student[0],
+            student_id,
             resume_report=resume_report_text,
             user_id=user_id,
         )
 
-        print("CareerAI: Resume report saved successfully.")
+        print(f"CareerAI: Resume report saved successfully ({elapsed_time:.2f}s, {model_used}).")
 
         resume_dashboard = generate_resume_score_dashboard(
             resume_report_text
         )
 
-        yield resume_dashboard, resume_report_text
+        footer = (
+            f"\n\n---\n✅ **Saved to My Reports** · "
+            f"Generated in **{elapsed_time:.1f}s** using `{model_used}`"
+        )
+
+        yield resume_dashboard, resume_report_text + footer
 
     except gr.Error:
         raise
@@ -739,13 +909,16 @@ def generate_pdf_report(report_text, student_name="Student", report_type="Career
     return file_path
 
 
+
 def download_latest_career_pdf(current_user):
+    user_id = get_authenticated_user_id(current_user)
+
     reports = get_saved_reports(user_id)
 
     if not reports:
         raise gr.Error("No saved reports are available.")
 
-    # Assumes get_saved_reports() returns newest records first.
+    # Newest reports first
     for report in reports:
         student_name = report[1]
         career_report = report[3]
@@ -758,6 +931,7 @@ def download_latest_career_pdf(current_user):
             )
 
     raise gr.Error("No career guidance report was found.")
+
 
 
 # ============================================================
@@ -990,31 +1164,230 @@ def display_career_interest_chart(current_user):
 
 custom_css = """
 /* ==========================================
-   CAREERAI - PROFESSIONAL NAVY THEME
+   CAREERAI - DUAL DARK / LIGHT THEME SYSTEM
 ========================================== */
 
-:root {
-    --background-fill-primary: #0B1220 !important;
-    --background-fill-secondary: #17243A !important;
-    --block-background-fill: #17243A !important;
-    --border-color-primary: #293B55 !important;
-    --body-text-color: #E5EAF2 !important;
-    --block-label-text-color: #C5D0DF !important;
-    --input-background-fill: #111D30 !important;
-    --input-border-color: #30435F !important;
+/* LIGHT THEME (default when html does not have .dark) */
+:root,
+html:not(.dark) {
+    color-scheme: light;
+    --cai-bg: #F4F7FB;
+    --cai-surface: #FFFFFF;
+    --cai-surface-alt: #F8FAFC;
+    --cai-input-bg: #FFFFFF;
+    --cai-input-hover: #F8FAFC;
+    --cai-border: #CBD5E1;
+    --cai-input-border: #CBD5E1;
+    --cai-text: #0F172A;
+    --cai-text-muted: #475569;
+    --cai-label: #334155;
+    --cai-placeholder: #64748B;
+    --cai-accent: #0E7490;
+    --cai-accent-border: #0891B2;
+    --cai-link: #0369A1;
+    --cai-hero-bg: linear-gradient(125deg, #E0F2FE, #ECFEFF);
+    --cai-hero-border: #BAE6FD;
+    --cai-hero-text: #334155;
+    --cai-auth-bg: linear-gradient(145deg, #FFFFFF, #F8FAFC);
+    --cai-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    --cai-btn-primary-bg: linear-gradient(110deg, #0E7490, #1D4ED8);
+    --cai-btn-primary-hover: linear-gradient(110deg, #0891B2, #2563EB);
+    --cai-btn-secondary-bg: #E2E8F0;
+    --cai-btn-secondary-hover: #CBD5E1;
+    --cai-btn-secondary-border: #94A3B8;
+    --cai-btn-secondary-text: #0F172A;
+    --cai-btn-stop-bg: #BE123C;
+    --cai-btn-stop-hover: #9F1239;
+    --cai-btn-stop-border: #9F1239;
+    --cai-tab-text: #475569;
+    --cai-tab-active-bg: #E0F2FE;
+    --cai-th-bg: #E2E8F0;
+    --cai-td-bg: #FFFFFF;
+    --cai-td-odd-bg: #F8FAFC;
+    --cai-td-text: #1E293B;
+    --cai-upload-bg: #F8FAFC;
+    --cai-upload-border: #64748B;
+    --cai-code-bg: #F1F5F9;
+    --cai-code-text: #0F172A;
+    --cai-error-bg: #FEF2F2;
+    --cai-error-border: #DC2626;
+    --cai-focus-ring: rgba(8, 145, 178, 0.18);
+
+    --body-background-fill: var(--cai-bg) !important;
+    --background-fill-primary: var(--cai-bg) !important;
+    --background-fill-secondary: var(--cai-surface) !important;
+    --panel-background-fill: var(--cai-surface) !important;
+    --panel-border-color: var(--cai-border) !important;
+    --block-background-fill: var(--cai-surface) !important;
+    --block-border-color: var(--cai-border) !important;
+    --block-label-background-fill: var(--cai-surface-alt) !important;
+    --block-label-border-color: var(--cai-border) !important;
+    --border-color-primary: var(--cai-border) !important;
+    --border-color-accent: var(--cai-accent-border) !important;
+    --body-text-color: var(--cai-text) !important;
+    --body-text-color-subdued: var(--cai-text-muted) !important;
+    --block-label-text-color: var(--cai-label) !important;
+    --block-title-text-color: var(--cai-text) !important;
+    --table-text-color: var(--cai-td-text) !important;
+    --table-border-color: var(--cai-border) !important;
+    --table-even-background-fill: var(--cai-td-bg) !important;
+    --table-odd-background-fill: var(--cai-td-odd-bg) !important;
+    --code-background-fill: var(--cai-code-bg) !important;
+    --input-background-fill: var(--cai-input-bg) !important;
+    --input-background-fill-hover: var(--cai-input-hover) !important;
+    --input-background-fill-focus: var(--cai-input-bg) !important;
+    --input-border-color: var(--cai-input-border) !important;
+    --input-border-color-hover: var(--cai-accent-border) !important;
+    --input-border-color-focus: var(--cai-accent-border) !important;
+    --input-placeholder-color: var(--cai-placeholder) !important;
+    --checkbox-background-color: var(--cai-input-bg) !important;
+    --checkbox-border-color: var(--cai-input-border) !important;
+    --checkbox-label-text-color: var(--cai-text) !important;
+    --button-primary-background-fill: #0E7490 !important;
+    --button-primary-background-fill-hover: #0891B2 !important;
+    --button-primary-text-color: #FFFFFF !important;
+    --button-secondary-background-fill: var(--cai-btn-secondary-bg) !important;
+    --button-secondary-background-fill-hover: var(--cai-btn-secondary-hover) !important;
+    --button-secondary-border-color: var(--cai-btn-secondary-border) !important;
+    --button-secondary-text-color: var(--cai-btn-secondary-text) !important;
+    --button-cancel-background-fill: var(--cai-btn-stop-bg) !important;
+    --button-cancel-background-fill-hover: var(--cai-btn-stop-hover) !important;
+    --button-cancel-text-color: #FFFFFF !important;
+    --error-background-fill: var(--cai-error-bg) !important;
+    --error-border-color: var(--cai-error-border) !important;
+    --shadow-drop: none !important;
+}
+
+/* DARK THEME (when html has .dark) */
+:root.dark,
+html.dark,
+.dark {
+    color-scheme: dark;
+    --cai-bg: #0B1220;
+    --cai-surface: #17243A;
+    --cai-surface-alt: #142238;
+    --cai-input-bg: #111D30;
+    --cai-input-hover: #14233A;
+    --cai-border: #293B55;
+    --cai-input-border: #30435F;
+    --cai-text: #E5EAF2;
+    --cai-text-muted: #9FB0C4;
+    --cai-label: #C5D0DF;
+    --cai-placeholder: #8293A9;
+    --cai-accent: #55C9CC;
+    --cai-accent-border: #48BFC2;
+    --cai-link: #69BFD0;
+    --cai-hero-bg: linear-gradient(125deg, #14243B, #1B3550);
+    --cai-hero-border: #304A68;
+    --cai-hero-text: #B9C9DA;
+    --cai-auth-bg: linear-gradient(145deg, #17243A, #111D30);
+    --cai-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
+    --cai-btn-primary-bg: linear-gradient(110deg, #258F9D, #376DAA);
+    --cai-btn-primary-hover: linear-gradient(110deg, #32A6B3, #477FB8);
+    --cai-btn-secondary-bg: #24354D;
+    --cai-btn-secondary-hover: #304660;
+    --cai-btn-secondary-border: #3A506D;
+    --cai-btn-secondary-text: #DCE6F1;
+    --cai-btn-stop-bg: #713D4B;
+    --cai-btn-stop-hover: #88495A;
+    --cai-btn-stop-border: #985363;
+    --cai-tab-text: #AAB9CC;
+    --cai-tab-active-bg: #172B40;
+    --cai-th-bg: #20334D;
+    --cai-td-bg: #142238;
+    --cai-td-odd-bg: #172840;
+    --cai-td-text: #D4DEEA;
+    --cai-upload-bg: #142238;
+    --cai-upload-border: #52718D;
+    --cai-code-bg: #0F1A2C;
+    --cai-code-text: #DCE6F1;
+    --cai-error-bg: #2B1620;
+    --cai-error-border: #985363;
+    --cai-focus-ring: rgba(72, 191, 194, 0.14);
+
     --button-primary-background-fill: #278F9D !important;
     --button-primary-background-fill-hover: #32A6B3 !important;
+}
+
+/* Synchronized page canvas */
+
+html,
+body,
+gradio-app {
+    background: var(--cai-bg) !important;
+    background-color: var(--cai-bg) !important;
+    color: var(--cai-text) !important;
+    margin: 0 !important;
+    transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 /* Main application background */
 
 .gradio-container {
-    max-width: 1500px !important;
-    margin: auto !important;
-    padding: 22px !important;
-    background: #0B1220 !important;
-    color: #E5EAF2 !important;
-    font-family: 'Inter', 'Segoe UI', sans-serif !important;
+    background: var(--cai-bg) !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+    padding-top: 56px !important;
+    padding-left: 3% !important;
+    padding-right: 3% !important;
+    font-family: 'Inter', sans-serif;
+    transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+/* Floating Dark / Light Theme Toggle Button */
+
+#careerai-theme-toggle {
+    position: fixed;
+    top: 12px;
+    right: 20px;
+    z-index: 9999;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--cai-surface);
+    color: var(--cai-text);
+    border: 1px solid var(--cai-border);
+    box-shadow: var(--cai-shadow);
+    font-family: 'Inter', sans-serif;
+    font-size: 13px;
+    font-weight: 650;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+#careerai-theme-toggle:hover {
+    border-color: var(--cai-accent-border);
+    transform: translateY(-1px);
+}
+
+/* ==========================================
+   FULL-SCREEN DASHBOARD LAYOUT
+========================================== */
+
+.gradio-container .main,
+.gradio-container .contain {
+    width: 100% !important;
+    max-width: none !important;
+    margin-left: auto !important;
+    margin-right: auto !important;
+}
+
+.gradio-container .main {
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+}
+
+.gradio-container .tabitem {
+    width: 100% !important;
+    max-width: none !important;
+}
+
+.gradio-container .tabitem > div {
+    width: 100% !important;
+    max-width: none !important;
 }
 
 /* General text */
@@ -1026,7 +1399,7 @@ custom_css = """
 .gradio-container h2,
 .gradio-container h3,
 .gradio-container .prose {
-    color: #E5EAF2 !important;
+    color: var(--cai-text) !important;
 }
 
 /* Main header */
@@ -1034,21 +1407,21 @@ custom_css = """
 .hero {
     padding: 30px 34px;
     border-radius: 18px;
-    background: linear-gradient(120deg, #14243B, #1B3550) !important;
-    border: 1px solid #304A68;
+    background: var(--cai-hero-bg) !important;
+    border: 1px solid var(--cai-hero-border);
     margin-bottom: 24px;
-    box-shadow: 0 8px 25px rgba(0, 0, 0, 0.18);
+    box-shadow: var(--cai-shadow);
 }
 
 .hero h1 {
-    color: #55C9CC !important;
+    color: var(--cai-accent) !important;
     font-size: 35px !important;
     font-weight: 800 !important;
     margin-bottom: 8px !important;
 }
 
 .hero p {
-    color: #B9C9DA !important;
+    color: var(--cai-hero-text) !important;
     font-size: 15px !important;
     line-height: 1.7;
 }
@@ -1056,7 +1429,7 @@ custom_css = """
 /* Section headings */
 
 .section-heading {
-    color: #E5EAF2 !important;
+    color: var(--cai-text) !important;
     font-size: 25px !important;
     font-weight: 750 !important;
     margin-bottom: 12px !important;
@@ -1065,24 +1438,24 @@ custom_css = """
 /* Information cards */
 
 .info-card {
-    background: #17243A !important;
-    border: 1px solid #293F5D !important;
+    background: var(--cai-surface) !important;
+    border: 1px solid var(--cai-border) !important;
     border-radius: 16px !important;
     padding: 22px !important;
     transition: all 0.25s ease;
+    box-shadow: var(--cai-shadow);
 }
 
 .info-card:hover {
-    border-color: #42AEB5 !important;
+    border-color: var(--cai-accent-border) !important;
     transform: translateY(-3px);
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.20);
 }
 
 /* All standard panels */
 
 .gradio-container .block,
 .gradio-container .form {
-    border-color: #293B55 !important;
+    border-color: var(--cai-border) !important;
 }
 
 /* Input fields */
@@ -1090,21 +1463,21 @@ custom_css = """
 .gradio-container input,
 .gradio-container textarea,
 .gradio-container select {
-    background: #111D30 !important;
-    color: #E5EAF2 !important;
-    border: 1px solid #30435F !important;
+    background: var(--cai-input-bg) !important;
+    color: var(--cai-text) !important;
+    border: 1px solid var(--cai-input-border) !important;
     border-radius: 10px !important;
 }
 
 .gradio-container input:focus,
 .gradio-container textarea:focus {
-    border-color: #48BFC2 !important;
-    box-shadow: 0 0 0 2px rgba(72, 191, 194, 0.12) !important;
+    border-color: var(--cai-accent-border) !important;
+    box-shadow: 0 0 0 2px var(--cai-focus-ring) !important;
 }
 
 .gradio-container input::placeholder,
 .gradio-container textarea::placeholder {
-    color: #8293A9 !important;
+    color: var(--cai-placeholder) !important;
     opacity: 1 !important;
 }
 
@@ -1112,7 +1485,7 @@ custom_css = """
 
 .gradio-container label,
 .gradio-container .wrap label {
-    color: #C5D0DF !important;
+    color: var(--cai-label) !important;
     font-weight: 600 !important;
 }
 
@@ -1127,45 +1500,49 @@ custom_css = """
 /* Primary buttons */
 
 .gradio-container button.primary {
-    background: linear-gradient(110deg, #258F9D, #376DAA) !important;
+    background: var(--cai-btn-primary-bg) !important;
     color: #FFFFFF !important;
     border: none !important;
 }
 
 .gradio-container button.primary:hover {
-    background: linear-gradient(110deg, #32A6B3, #477FB8) !important;
+    background: var(--cai-btn-primary-hover) !important;
     transform: translateY(-1px);
 }
 
 /* Secondary buttons */
 
 .gradio-container button.secondary {
-    background: #24354D !important;
-    color: #DCE6F1 !important;
-    border: 1px solid #3A506D !important;
+    background: var(--cai-btn-secondary-bg) !important;
+    color: var(--cai-btn-secondary-text) !important;
+    border: 1px solid var(--cai-btn-secondary-border) !important;
 }
 
 .gradio-container button.secondary:hover {
-    background: #304660 !important;
+    background: var(--cai-btn-secondary-hover) !important;
 }
 
 /* Stop / delete buttons */
 
 .gradio-container button.stop {
-    background: #713D4B !important;
+    background: var(--cai-btn-stop-bg) !important;
     color: #FFFFFF !important;
-    border: 1px solid #985363 !important;
+    border: 1px solid var(--cai-btn-stop-border) !important;
+}
+
+.gradio-container button.stop:hover {
+    background: var(--cai-btn-stop-hover) !important;
 }
 
 /* Navigation tabs */
 
 .gradio-container .tab-nav {
-    border-bottom: 1px solid #30435F !important;
+    border-bottom: 1px solid var(--cai-input-border) !important;
     gap: 8px !important;
 }
 
 .gradio-container .tab-nav button {
-    color: #AAB9CC !important;
+    color: var(--cai-tab-text) !important;
     background: transparent !important;
     border-radius: 9px 9px 0 0 !important;
     font-weight: 650 !important;
@@ -1173,85 +1550,178 @@ custom_css = """
 }
 
 .gradio-container .tab-nav button.selected {
-    color: #55C9CC !important;
-    background: #172B40 !important;
-    border-bottom: 3px solid #48BFC2 !important;
+    color: var(--cai-accent) !important;
+    background: var(--cai-tab-active-bg) !important;
+    border-bottom: 3px solid var(--cai-accent-border) !important;
 }
 
 /* Tables */
 
 .gradio-container table {
-    background: #142238 !important;
-    border-color: #30435F !important;
-    color: #E5EAF2 !important;
+    background: var(--cai-td-bg) !important;
+    border-color: var(--cai-input-border) !important;
+    color: var(--cai-text) !important;
 }
 
 .gradio-container th {
-    background: #20334D !important;
-    color: #55C9CC !important;
+    background: var(--cai-th-bg) !important;
+    color: var(--cai-accent) !important;
     padding: 13px !important;
 }
 
 .gradio-container td {
-    color: #D4DEEA !important;
+    color: var(--cai-td-text) !important;
     padding: 12px !important;
-    border-color: #30435F !important;
+    border-color: var(--cai-input-border) !important;
 }
 
 /* File upload areas */
 
 .gradio-container .upload-container,
 .gradio-container [data-testid="file-upload"] {
-    background: #142238 !important;
-    border: 1px dashed #52718D !important;
+    background: var(--cai-upload-bg) !important;
+    border: 1px dashed var(--cai-upload-border) !important;
     border-radius: 14px !important;
 }
 
 /* Markdown output panels */
 
 .gradio-container .prose {
-    color: #DCE6F1 !important;
+    color: var(--cai-td-text) !important;
 }
 
 .gradio-container .prose h1,
 .gradio-container .prose h2,
 .gradio-container .prose h3 {
-    color: #55C9CC !important;
+    color: var(--cai-accent) !important;
 }
 
 .gradio-container .prose a {
-    color: #69BFD0 !important;
+    color: var(--cai-link) !important;
 }
 
 /* Dividers */
 
 .gradio-container hr {
-    border-color: #30435F !important;
+    border-color: var(--cai-input-border) !important;
     opacity: 0.8;
 }
 
 /* Checkboxes */
 
 .gradio-container input[type="checkbox"] {
-    accent-color: #42AEB5 !important;
+    accent-color: var(--cai-accent-border) !important;
 }
 
 /* Dropdown menus */
 
 .gradio-container [role="listbox"],
-.gradio-container [role="option"] {
-    background: #17243A !important;
-    color: #E5EAF2 !important;
+.gradio-container [role="option"],
+.gradio-container ul.options {
+    background: var(--cai-surface) !important;
+    color: var(--cai-text) !important;
+    border-color: var(--cai-input-border) !important;
+}
+
+.gradio-container [role="option"]:hover,
+.gradio-container [role="option"].active {
+    background: var(--cai-btn-secondary-bg) !important;
+}
+
+/* Footer & code blocks */
+
+.gradio-container footer,
+.gradio-container footer a {
+    color: var(--cai-text-muted) !important;
+    background: transparent !important;
+}
+
+.gradio-container pre,
+.gradio-container code {
+    background: var(--cai-code-bg) !important;
+    color: var(--cai-code-text) !important;
+    border-color: var(--cai-border) !important;
+}
+
+/* Avoid jarring white/opaque progress flash during background updates */
+
+.gradio-container .wrap.default,
+.gradio-container .eta-bar {
+    background: transparent !important;
 }
 
 /* Authentication card */
 
 .auth-card {
-    background: linear-gradient(145deg, #17243A, #111D30) !important;
-    border: 1px solid #304A68 !important;
+    background: var(--cai-auth-bg) !important;
+    border: 1px solid var(--cai-hero-border) !important;
     border-radius: 20px !important;
     padding: 28px !important;
-    box-shadow: 0 12px 35px rgba(0, 0, 0, 0.22);
+    box-shadow: var(--cai-shadow);
+}
+
+/* Welcome, auth heading & dashboard header */
+
+.welcome-hero {
+    padding: 40px 36px;
+    border-radius: 20px;
+    background: var(--cai-hero-bg) !important;
+    border: 1px solid var(--cai-hero-border);
+    margin-bottom: 24px;
+    text-align: center;
+    box-shadow: var(--cai-shadow);
+}
+
+.welcome-hero h1 {
+    color: var(--cai-accent) !important;
+    font-size: 40px !important;
+    font-weight: 800 !important;
+    margin-bottom: 10px !important;
+}
+
+.welcome-hero h2 {
+    color: var(--cai-text) !important;
+    font-size: 26px !important;
+    font-weight: 700 !important;
+    line-height: 1.35;
+    margin-bottom: 14px !important;
+}
+
+.welcome-hero p {
+    color: var(--cai-hero-text) !important;
+    font-size: 15px !important;
+    line-height: 1.7;
+    max-width: 720px;
+    margin: 0 auto 10px auto !important;
+}
+
+.auth-heading {
+    color: var(--cai-accent) !important;
+    font-size: 24px !important;
+    font-weight: 750 !important;
+    text-align: center;
+    margin-bottom: 8px !important;
+}
+
+.dashboard-header {
+    padding: 20px 26px;
+    border-radius: 16px;
+    background: var(--cai-hero-bg) !important;
+    border: 1px solid var(--cai-hero-border);
+    box-shadow: var(--cai-shadow);
+}
+
+.dashboard-header h2 {
+    color: var(--cai-accent) !important;
+    font-size: 24px !important;
+    font-weight: 800 !important;
+    margin: 0 0 4px 0 !important;
+}
+
+.dashboard-header p {
+    color: var(--cai-text-muted) !important;
+    font-size: 14px !important;
+    margin: 0 !important;
 }
 
 /* Responsive layout */
@@ -1293,7 +1763,11 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
     # AUTHENTICATION AND WELCOME EXPERIENCE
     # ==========================================
 
-    current_user = gr.State(value=None)
+    current_user = gr.BrowserState(
+        default_value=None,
+        storage_key="careerai_secure_session",
+        secret=BROWSER_STORAGE_SECRET,
+    )
 
     # ------------------------------------------
     # AUTHENTICATION PAGE
@@ -1443,7 +1917,7 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
         gr.HTML("""
         <div class="dashboard-header" style="width:100%">
             <h2>🚀 CareerAI Dashboard</h2>
-            <p style="color:#CBD5E1">
+            <p>
                 Your intelligent career development workspace.
             </p>
         </div>
@@ -1750,7 +2224,7 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
     # RESUME TEXT EXTRACTION
     extract_button.click(
         fn=extract_resume_text,
-        inputs=resume_file,
+        inputs=[resume_file, current_user],
         outputs=resume_text_preview,
         show_progress="full",
     )
@@ -1892,8 +2366,15 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
             register_status,
             register_panel,
             login_panel,
+            register_password,
+            register_confirm_password,
         ],
     )
+
+    
+    # ==========================================
+    # LOGIN EVENT
+    # ==========================================
 
     login_button.click(
         fn=handle_login,
@@ -1907,36 +2388,291 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
             auth_page,
             main_app,
             dashboard_topbar,
+            login_password,
         ],
     )
+
+    # ==========================================
+    # LOGOUT EVENT
+    # ==========================================
 
     logout_button.click(
         fn=handle_logout,
         inputs=None,
+        js="() => { try { localStorage.removeItem('careerai_secure_session'); } catch (e) {} }",
         outputs=[
             current_user,
             login_status,
             auth_page,
             main_app,
             dashboard_topbar,
+            choice_panel,
+            register_panel,
+            login_panel,
+            login_email,
+            login_password,
+            dashboard_output,
+            student_name,
+            student_skills,
+            career_interest,
+            career_report,
+            resume_file,
+            resume_text_preview,
+            resume_score_display,
+            resume_report,
+            saved_reports_output,
+            open_report_id,
+            report_preview_output,
+            search_name_input,
+            search_results_output,
+            delete_report_id,
+            delete_output,
+            pdf_download_output,
+            career_chart_output,
         ],
-    )   
+    )
 
+    # ==========================================
+    # RESTORE LOGIN SESSION AFTER REFRESH
+    # ==========================================
+
+    def restore_session(session_token):
+
+        if isinstance(session_token, str) and session_token:
+            try:
+                session_data = session_serializer.loads(
+                    session_token,
+                    salt="careerai-session",
+                    max_age=7 * 24 * 60 * 60,
+                )
+
+                if isinstance(session_data, dict) and "user_id" in session_data:
+                    user_id = session_data["user_id"]
+
+                    from database import connect_db
+                    conn = connect_db()
+                    try:
+                        row = conn.execute(
+                            "SELECT 1 FROM users WHERE user_id = ?",
+                            (user_id,),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+
+                    if row is not None:
+                        return (
+                            gr.update(),
+                            gr.update(visible=False),
+                            gr.update(visible=True),
+                            gr.update(visible=True),
+                            display_dashboard(session_token),
+                        )
+
+            except (BadSignature, SignatureExpired, TypeError, KeyError, ValueError):
+                pass
+
+            # Replace stale/expired/deleted-user token in localStorage
+            return (
+                {"logged_out": True},
+                gr.update(visible=True),
+                gr.update(visible=False),
+                gr.update(visible=False),
+                "",
+            )
+
+        return (
+            gr.update(),
+            gr.update(visible=True),
+            gr.update(visible=False),
+            gr.update(visible=False),
+            "",
+        )
+
+    # ==========================================
+    # RUN WHEN WEBSITE OPENS OR REFRESHES
+    # ==========================================
+
+    app.load(
+        fn=restore_session,
+        inputs=current_user,
+        outputs=[
+            current_user,
+            auth_page,
+            main_app,
+            dashboard_topbar,
+            dashboard_output,
+        ],
+        show_progress="hidden",
+    )
+
+
+    
 
 # ============================================================
 # 12. START APPLICATION
 # ============================================================
 
+careerai_theme = gr.themes.Base(
+    primary_hue="cyan",
+    secondary_hue="blue",
+    neutral_hue="slate",
+).set(
+    # Light theme values
+    body_background_fill="#F4F7FB",
+    background_fill_primary="#F4F7FB",
+    background_fill_secondary="#FFFFFF",
+    body_text_color="#0F172A",
+    body_text_color_subdued="#475569",
+    block_background_fill="#FFFFFF",
+    block_border_color="#CBD5E1",
+    block_label_background_fill="#F8FAFC",
+    block_label_border_color="#CBD5E1",
+    block_label_text_color="#334155",
+    block_title_text_color="#0F172A",
+    panel_background_fill="#FFFFFF",
+    panel_border_color="#CBD5E1",
+    border_color_primary="#CBD5E1",
+    border_color_accent="#0891B2",
+    input_background_fill="#FFFFFF",
+    input_background_fill_hover="#F8FAFC",
+    input_background_fill_focus="#FFFFFF",
+    input_border_color="#CBD5E1",
+    input_border_color_hover="#0891B2",
+    input_border_color_focus="#0891B2",
+    input_placeholder_color="#64748B",
+    table_border_color="#CBD5E1",
+    table_even_background_fill="#FFFFFF",
+    table_odd_background_fill="#F8FAFC",
+    table_text_color="#1E293B",
+    code_background_fill="#F1F5F9",
+    checkbox_background_color="#FFFFFF",
+    checkbox_border_color="#CBD5E1",
+    checkbox_label_text_color="#0F172A",
+    button_primary_background_fill="#0E7490",
+    button_primary_background_fill_hover="#0891B2",
+    button_primary_text_color="#FFFFFF",
+    button_secondary_background_fill="#E2E8F0",
+    button_secondary_background_fill_hover="#CBD5E1",
+    button_secondary_border_color="#94A3B8",
+    button_secondary_text_color="#0F172A",
+    button_cancel_background_fill="#BE123C",
+    button_cancel_background_fill_hover="#9F1239",
+    button_cancel_text_color="#FFFFFF",
+    error_background_fill="#FEF2F2",
+    error_border_color="#DC2626",
+
+    # Dark theme values
+    body_background_fill_dark="#0B1220",
+    background_fill_primary_dark="#0B1220",
+    background_fill_secondary_dark="#17243A",
+    body_text_color_dark="#E5EAF2",
+    body_text_color_subdued_dark="#9FB0C4",
+    block_background_fill_dark="#17243A",
+    block_border_color_dark="#293B55",
+    block_label_background_fill_dark="#142238",
+    block_label_border_color_dark="#293B55",
+    block_label_text_color_dark="#C5D0DF",
+    block_title_text_color_dark="#E5EAF2",
+    panel_background_fill_dark="#17243A",
+    panel_border_color_dark="#293B55",
+    border_color_primary_dark="#293B55",
+    border_color_accent_dark="#48BFC2",
+    input_background_fill_dark="#111D30",
+    input_background_fill_hover_dark="#14233A",
+    input_background_fill_focus_dark="#111D30",
+    input_border_color_dark="#30435F",
+    input_border_color_hover_dark="#42AEB5",
+    input_border_color_focus_dark="#48BFC2",
+    input_placeholder_color_dark="#8293A9",
+    table_border_color_dark="#30435F",
+    table_even_background_fill_dark="#142238",
+    table_odd_background_fill_dark="#172840",
+    table_text_color_dark="#D4DEEA",
+    code_background_fill_dark="#0F1A2C",
+    checkbox_background_color_dark="#111D30",
+    checkbox_border_color_dark="#30435F",
+    checkbox_label_text_color_dark="#E5EAF2",
+    button_primary_background_fill_dark="#278F9D",
+    button_primary_background_fill_hover_dark="#32A6B3",
+    button_primary_text_color_dark="#FFFFFF",
+    button_secondary_background_fill_dark="#24354D",
+    button_secondary_background_fill_hover_dark="#304660",
+    button_secondary_border_color_dark="#3A506D",
+    button_secondary_text_color_dark="#DCE6F1",
+    button_cancel_background_fill_dark="#713D4B",
+    button_cancel_background_fill_hover_dark="#88495A",
+    button_cancel_text_color_dark="#FFFFFF",
+    error_background_fill_dark="#2B1620",
+    error_border_color_dark="#985363",
+)
+
+theme_toggle_head = """
+<script>
+  (function () {
+    var STORAGE_KEY = 'careerai_theme';
+
+    function getSavedTheme() {
+      try {
+        var saved = localStorage.getItem(STORAGE_KEY);
+        if (saved === 'dark' || saved === 'light') return saved;
+      } catch (e) {}
+      return 'dark';
+    }
+
+    function applyTheme(mode) {
+      var isDark = mode === 'dark';
+      document.documentElement.classList.toggle('dark', isDark);
+      document.documentElement.setAttribute('data-theme', mode);
+      document.documentElement.style.colorScheme = mode;
+      document.documentElement.style.backgroundColor = isDark ? '#0B1220' : '#F4F7FB';
+
+      if (document.body) {
+        document.body.classList.toggle('dark', isDark);
+        document.body.style.backgroundColor = isDark ? '#0B1220' : '#F4F7FB';
+        document.body.style.color = isDark ? '#E5EAF2' : '#0F172A';
+      }
+
+      var btn = document.getElementById('careerai-theme-toggle');
+      if (btn) {
+        btn.textContent = isDark ? '☀️ Light Mode' : '🌙 Dark Mode';
+        btn.setAttribute('aria-label', isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode');
+        btn.title = isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode';
+      }
+    }
+
+    function mountToggleButton() {
+      if (!document.body || document.getElementById('careerai-theme-toggle')) return;
+      var btn = document.createElement('button');
+      btn.id = 'careerai-theme-toggle';
+      btn.type = 'button';
+      btn.addEventListener('click', function () {
+        var next = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
+        try { localStorage.setItem(STORAGE_KEY, next); } catch (e) {}
+        applyTheme(next);
+      });
+      document.body.appendChild(btn);
+      applyTheme(getSavedTheme());
+    }
+
+    // Apply saved theme immediately before first paint to prevent flashing
+    applyTheme(getSavedTheme());
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', mountToggleButton);
+    } else {
+      mountToggleButton();
+    }
+  })();
+</script>
+"""
+
 if __name__ == "__main__":
     app.queue(default_concurrency_limit=2)
     app.launch(
         server_name="0.0.0.0",
-        server_port=int(os.environ.get("PORT",10000)),
+        server_port=int(os.environ.get("PORT", 1000)),
         show_error=True,
-        theme=gr.themes.Base(
-            primary_hue="cyan",
-            secondary_hue="blue",
-            neutral_hue="slate",
-        ),
+        theme=careerai_theme,
         css=custom_css,
+        head=theme_toggle_head,
     )

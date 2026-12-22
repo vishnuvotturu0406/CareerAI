@@ -1,5 +1,12 @@
+from pathlib import Path
+import re
+
+import gradio as gr
+from docx import Document
+from pypdf import PdfReader
+
+
 def generate_resume_score_dashboard(report_text):
-    import re
 
     if not report_text:
         return "### 📊 Resume Score\nNo score available."
