@@ -2,6 +2,7 @@ import os
 import re
 import time
 import tempfile
+import base64
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -943,39 +944,74 @@ def download_latest_career_pdf(current_user):
 # 7. SAVED REPORTS, SEARCH AND DELETE
 # ============================================================
 
+
 def display_saved_reports(current_user):
     user_id = get_authenticated_user_id(current_user)
-
     reports = get_saved_reports(user_id)
 
     if not reports:
-        return "## 📚 Saved CareerAI Files\n\nNo saved reports found."
+        return "<h3>No saved reports found.</h3>"
 
-    result = (
-        "## 📚 Your Saved CareerAI Files\n\n"
-        "| Report ID | File Name | Report Type | Created At |\n"
-        "|---:|---|---|---|\n"
-    )
+    result = """
+    <h2>📚 Your Saved CareerAI Files</h2>
+    <table style="width:100%; border-collapse:collapse;">
+    <tr>
+        <th>Report ID</th>
+        <th>File Name</th>
+        <th>Report Type</th>
+        <th>Created At</th>
+        <th>Download</th>
+    </tr>
+    """
 
     for report in reports:
-        report_id, name = report[0], report[1]
-        career_report, resume_report = report[3], report[4]
+        report_id = report[0]
+        name = report[1] or "Student"
+        career_report = report[3]
+        resume_report = report[4]
         created_at = report[5]
         clean_name = safe_filename(name)
 
-        if career_report and career_report.strip():
-            result += (
-                f"| {report_id} | {clean_name}_Career_Guidance.pdf "
-                f"| Career Guidance | {created_at} |\n"
-            )
+        report_items = [
+            (career_report, "Career_Guidance"),
+            (resume_report, "Resume_Analysis")
+        ]
 
-        if resume_report and resume_report.strip():
-            result += (
-                f"| {report_id} | {clean_name}_Resume_Analysis "
-                f"| Resume Analysis | {created_at} |\n"
-            )
+        for report_text, report_type in report_items:
 
+            if report_text and report_text.strip():
+
+                pdf_path = generate_pdf_report(
+                    report_text,
+                    name,
+                    report_type
+                )
+
+                with open(pdf_path, "rb") as pdf_file:
+                    pdf_data = base64.b64encode(
+                        pdf_file.read()
+                    ).decode("utf-8")
+
+                filename = f"{clean_name}_{report_id}_{report_type}.pdf"
+
+                result += f"""
+                <tr>
+                    <td>{report_id}</td>
+                    <td>{filename}</td>
+                    <td>{report_type.replace('_', ' ')}</td>
+                    <td>{created_at}</td>
+                    <td>
+                        <a href="data:application/pdf;base64,{pdf_data}"
+                           download="{filename}">
+                           ⬇ Download
+                        </a>
+                    </td>
+                </tr>
+                """
+
+    result += "</table>"
     return result
+
 
 
 def open_saved_report(report_id, current_user):
@@ -2111,7 +2147,7 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
                 variant="primary",
             )
 
-            saved_reports_output = gr.Markdown()
+            saved_reports_output = gr.HTML()
 
             gr.Markdown("---")
             gr.Markdown("### 📂 Open a Saved Report")
@@ -2164,17 +2200,9 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
 
             delete_output = gr.Markdown()
 
-            gr.Markdown("---")
-            gr.Markdown("### 📥 Download Latest Career Report")
+            
 
-            download_pdf_button = gr.Button(
-                "Generate Personalised PDF",
-                variant="primary",
-            )
-
-            pdf_download_output = gr.File(
-                label="Your Downloadable PDF"
-            )
+            
 
 
         # ----------------------------------------------------
@@ -2299,11 +2327,7 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
     )
 
     # DOWNLOAD CAREER PDF
-    download_pdf_button.click(
-        fn=download_latest_career_pdf,
-        inputs=current_user,
-        outputs=pdf_download_output,
-    )
+    
 
     # CAREER INTEREST ANALYTICS
     chart_button.click(
@@ -2427,7 +2451,7 @@ with gr.Blocks(title="CareerAI - Smart Career Guidance") as app:
             search_results_output,
             delete_report_id,
             delete_output,
-            pdf_download_output,
+            
             career_chart_output,
         ],
     )
@@ -2670,7 +2694,7 @@ if __name__ == "__main__":
     app.queue(default_concurrency_limit=2)
     app.launch(
         server_name="0.0.0.0",
-        server_port=int(os.environ.get("PORT", 1000)),
+        server_port=int(os.environ.get("PORT", 1002)),
         show_error=True,
         theme=careerai_theme,
         css=custom_css,
