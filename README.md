@@ -24,3 +24,22 @@ CareerAI is an AI-powered career guidance and resume analysis platform.
 - Career interest analytics
 
 Built using Python, Gradio, Gemini AI and SQLite.
+
+
+
+
+## 🌐 Live Demo
+
+🚀 **Try CareerAI here:**
+
+👉 [Visit CareerAI Website
+## 🌐 Live Demo
+
+🚀 **Try CareerAI here:**
+
+👉 [Visit CareerAI]
+
+ Website(https://careerai-c7ij.onrender.com)
+
+
+
