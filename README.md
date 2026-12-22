@@ -32,11 +32,6 @@ Built using Python, Gradio, Gemini AI and SQLite.
 
 🚀 **Try CareerAI here:**
 
-👉 [Visit CareerAI Website
-## 🌐 Live Demo
-
-🚀 **Try CareerAI here:**
-
 👉 [Visit CareerAI]
 
  Website(https://careerai-c7ij.onrender.com)
